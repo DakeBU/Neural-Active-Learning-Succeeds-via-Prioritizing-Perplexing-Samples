@@ -2,7 +2,7 @@
 
 Official Implementation of **Provably Neural Active Learning Succeeds via Prioritizing Perplexing Samples**.
 
-This repository contains a reader-friendly reproduction entry point plus the original long-running scripts from the private `DL` working directory.
+This repository contains code for reproducing the simulation figures in the paper.
 
 ## Quick Start
 
@@ -13,21 +13,21 @@ pip install -r requirements.txt
 python3 reproduce_figures.py
 ```
 
-The command writes:
+The command reproduces Figure 2 with the paper hyperparameters and writes:
 
-- `Figures/active_learning_perplexing_samples_demo.png`
-- `Figures/active_learning_perplexing_samples_demo.json`
+- `Figures/Figure_2_learning_memorization_progress.png`
+- `Figures/Figure_2_learning_memorization_progress.json`
 
-The quick script runs a compact CPU experiment for the two-layer neural active-learning model. It compares the paper's perplexing/low-confidence sample rule against random sampling and plots test accuracy, hard-feature coverage, and training loss.
+The script compares the full-trained model with Random Sampling, Uncertainty Sampling, and Diversity Sampling. Each panel follows the paper figure layout: feature/noise learning progress, train/test loss, and accuracy.
 
 ## Reproduced Figure
 
-![Reproduced active-learning figure](Figures/active_learning_perplexing_samples_demo.png)
+![Reproduced Figure 2](Figures/Figure_2_learning_memorization_progress.png)
 
 ## Repository Layout
 
-- `reproduce_figures.py`: self-contained, deterministic CPU reproduction for a smoke-test figure.
-- `src/legacy/`: paper-scale scripts copied from the original `DL` codebase. These scripts preserve the original hard-coded experiment settings and can be used for longer runs.
+- `reproduce_figures.py`: self-contained reproduction of Figure 2 using the paper hyperparameters by default.
+- `src/legacy/`: reference scripts for paper-scale experiments.
 - `CITATION.bib`: BibTeX entry for the paper.
 
 ## Citation

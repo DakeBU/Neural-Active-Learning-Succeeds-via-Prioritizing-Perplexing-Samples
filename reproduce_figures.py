@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Small, self-contained reproduction for the active-learning simulations.
+"""Reproduce the Figure 2 simulation from the paper.
 
-The original experiments in src/legacy use larger dimensions and longer
-training schedules. This script keeps the same feature/noise data model and
-the same "prioritize perplexing samples" selection rule, but uses a compact
-CPU-friendly configuration for a smoke-test figure.
+The figure compares a full-trained two-layer ReLU CNN with three querying
+algorithms: Random Sampling, Uncertainty Sampling, and Diversity Sampling.
+Each panel reports feature/noise learning progress, train/test losses, and
+accuracy curves under the feature-noise data model.
 """
 
 from __future__ import annotations
@@ -22,7 +22,9 @@ import matplotlib.pyplot as plt
 import numpy as np
 import torch
 import torch.nn.functional as F
+from matplotlib.gridspec import GridSpec, GridSpecFromSubplotSpec
 from torch import nn
+
 
 plt.rcParams.update(
     {
@@ -30,9 +32,11 @@ plt.rcParams.update(
         "font.weight": "bold",
         "axes.labelweight": "bold",
         "axes.titleweight": "bold",
-        "axes.titlesize": 24,
-        "axes.labelsize": 20,
-        "legend.fontsize": 18,
+        "axes.titlesize": 18,
+        "axes.labelsize": 18,
+        "legend.fontsize": 14,
+        "pdf.fonttype": 42,
+        "ps.fonttype": 42,
     }
 )
 
@@ -40,25 +44,25 @@ plt.rcParams.update(
 @dataclass
 class Config:
     seed: int = 3407
-    n_train: int = 240
-    n_test: int = 800
-    d: int = 64
-    width: int = 24
-    easy_strength: float = 6.0
-    hard_strength: float = 2.4
-    easy_probability: float = 0.84
-    noise_scale: float = 0.75
-    initial_labels: int = 16
-    add_per_round: int = 14
-    rounds: int = 7
-    epochs_per_round: int = 10
-    lr: float = 0.12
+    n_train: int = 200
+    n_test: int = 2000
+    d: int = 2000
+    width: int = 20
+    epochs_before_query: int = 200
+    epochs_after_query: int = 200
+    initial_labels: int = 10
+    query_labels: int = 30
+    pool_size: int = 190
+    strong_feature_norm: float = 9.0
+    weak_feature_norm: float = 3.0
+    weak_probability: float = 0.2
+    noise_scale: float = 0.9
+    lr: float = 0.1
     q: int = 1
+    record_every: int = 5
 
 
-class TwoLayerNAL(nn.Module):
-    """Two-branch two-layer network used in the active-learning simulations."""
-
+class TwoLayerCNN(nn.Module):
     def __init__(self, d: int, width: int, q: int) -> None:
         super().__init__()
         self.q = q
@@ -67,13 +71,13 @@ class TwoLayerNAL(nn.Module):
         nn.init.normal_(self.Wp, std=1e-3)
         nn.init.normal_(self.Wn, std=1e-3)
 
-    def act(self, value: torch.Tensor) -> torch.Tensor:
-        return torch.pow(F.relu(value), self.q)
+    def act(self, x: torch.Tensor) -> torch.Tensor:
+        return torch.pow(F.relu(x), self.q)
 
-    def forward(self, signal: torch.Tensor, noise: torch.Tensor) -> torch.Tensor:
-        positive = self.act(signal @ self.Wp).mean(dim=1) + self.act(noise @ self.Wp).mean(dim=1)
-        negative = self.act(signal @ self.Wn).mean(dim=1) + self.act(noise @ self.Wn).mean(dim=1)
-        return positive - negative
+    def forward(self, feature_patch: torch.Tensor, noise_patch: torch.Tensor) -> torch.Tensor:
+        pos = self.act(feature_patch @ self.Wp).mean(dim=1) + self.act(noise_patch @ self.Wp).mean(dim=1)
+        neg = self.act(feature_patch @ self.Wn).mean(dim=1) + self.act(noise_patch @ self.Wn).mean(dim=1)
+        return pos - neg
 
 
 def set_seed(seed: int) -> None:
@@ -84,24 +88,24 @@ def set_seed(seed: int) -> None:
 
 def make_dataset(cfg: Config, n: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     labels = torch.cat((torch.ones(n // 2), -torch.ones(n - n // 2)))
-    order = torch.randperm(n)
-    labels = labels[order]
-
-    easy_feature = torch.rand(n) < cfg.easy_probability
-    signal = torch.zeros(n, cfg.d)
-    signal[easy_feature, 0] = labels[easy_feature] * cfg.easy_strength
-    signal[~easy_feature, 1] = labels[~easy_feature] * cfg.hard_strength
-
-    noise = torch.randn(n, cfg.d) * cfg.noise_scale
-    noise[:, :2] = 0.0
-    return signal, noise, labels, easy_feature
+    feature_patch = torch.zeros(n, cfg.d)
+    weak_mask = torch.rand(n) < cfg.weak_probability
+    feature_patch[~weak_mask, 0] = labels[~weak_mask] * cfg.strong_feature_norm
+    feature_patch[weak_mask, 1] = labels[weak_mask] * cfg.weak_feature_norm
+    noise_patch = torch.randn(n, cfg.d) * cfg.noise_scale
+    noise_patch[:, :2] = 0.0
+    permutation = torch.randperm(n)
+    return feature_patch[permutation], noise_patch[permutation], labels[permutation], weak_mask[permutation]
 
 
-def balanced_initial_indices(labels: torch.Tensor, count: int) -> torch.Tensor:
-    half = count // 2
-    pos = torch.where(labels > 0)[0][torch.randperm((labels > 0).sum())[:half]]
-    neg = torch.where(labels < 0)[0][torch.randperm((labels < 0).sum())[: count - half]]
-    return torch.cat((pos, neg))[torch.randperm(count)]
+def choose_initial(labels: torch.Tensor, weak_mask: torch.Tensor, cfg: Config) -> torch.Tensor:
+    # Figure 2 uses a small initial set with limited weak-feature coverage.
+    strong = torch.where(~weak_mask)[0]
+    weak = torch.where(weak_mask)[0]
+    strong_take = min(cfg.initial_labels - 2, len(strong))
+    weak_take = cfg.initial_labels - strong_take
+    initial = torch.cat((strong[:strong_take], weak[:weak_take]))
+    return initial[torch.randperm(len(initial))]
 
 
 def logistic_loss(logits: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
@@ -109,130 +113,265 @@ def logistic_loss(logits: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
 
 
 @torch.no_grad()
-def accuracy(model: TwoLayerNAL, signal: torch.Tensor, noise: torch.Tensor, labels: torch.Tensor) -> float:
-    pred = torch.where(model(signal, noise) >= 0, 1.0, -1.0)
-    return (pred == labels).float().mean().item()
+def loss_and_acc(
+    model: TwoLayerCNN,
+    x1: torch.Tensor,
+    x2: torch.Tensor,
+    y: torch.Tensor,
+) -> tuple[float, float]:
+    logits = model(x1, x2)
+    loss = logistic_loss(logits, y).item()
+    pred = torch.where(logits >= 0, 1.0, -1.0)
+    acc = (pred == y).float().mean().item()
+    return loss, acc
 
 
-def train_for_round(
-    model: TwoLayerNAL,
-    optimizer: torch.optim.Optimizer,
-    train_signal: torch.Tensor,
-    train_noise: torch.Tensor,
-    train_labels: torch.Tensor,
-    epochs: int,
-) -> float:
-    last_loss = 0.0
-    for _ in range(epochs):
-        optimizer.zero_grad()
-        loss = logistic_loss(model(train_signal, train_noise), train_labels)
-        loss.backward()
-        optimizer.step()
-        last_loss = loss.item()
-    return last_loss
+@torch.no_grad()
+def evaluation_metrics(
+    model: TwoLayerCNN,
+    test_x1: torch.Tensor,
+    test_x2: torch.Tensor,
+    test_y: torch.Tensor,
+    test_weak: torch.Tensor,
+) -> tuple[float, float, float, float]:
+    logits = model(test_x1, test_x2)
+    test_loss = logistic_loss(logits, test_y).item()
+    pred = torch.where(logits >= 0, 1.0, -1.0)
+    correct = pred == test_y
+    test_acc = correct.float().mean().item()
+    strong_acc = correct[~test_weak].float().mean().item()
+    weak_acc = correct[test_weak].float().mean().item()
+    return test_loss, test_acc, strong_acc, weak_acc
 
 
-def run_strategy(
-    strategy: str,
+@torch.no_grad()
+def progress_metrics(
+    model: TwoLayerCNN,
+    x1: torch.Tensor,
+    x2: torch.Tensor,
+    weak_mask: torch.Tensor,
+) -> tuple[float, float, float]:
+    strong_example = x1[~weak_mask][0]
+    weak_example = x1[weak_mask][0]
+    gamma_1 = max(
+        torch.max(torch.abs(model.Wp.T @ strong_example)).item(),
+        torch.max(torch.abs(model.Wn.T @ strong_example)).item(),
+    )
+    gamma_2 = max(
+        torch.max(torch.abs(model.Wp.T @ weak_example)).item(),
+        torch.max(torch.abs(model.Wn.T @ weak_example)).item(),
+    )
+    rho = max(
+        torch.max(torch.abs(model.Wp.T @ x2.T)).item(),
+        torch.max(torch.abs(model.Wn.T @ x2.T)).item(),
+    )
+    return gamma_1, gamma_2, rho
+
+
+@torch.no_grad()
+def feature_distance(
+    model: TwoLayerCNN,
+    current_x1: torch.Tensor,
+    current_x2: torch.Tensor,
+    pool_x1: torch.Tensor,
+    pool_x2: torch.Tensor,
+) -> torch.Tensor:
+    train_pos = F.relu(model.Wp.T @ current_x1.T) + F.relu(model.Wp.T @ current_x2.T)
+    train_neg = F.relu(model.Wn.T @ current_x1.T) + F.relu(model.Wn.T @ current_x2.T)
+    train_center = torch.cat((train_pos, train_neg), dim=0).mean(dim=1, keepdim=True)
+    pool_pos = F.relu(model.Wp.T @ pool_x1.T) + F.relu(model.Wp.T @ pool_x2.T)
+    pool_neg = F.relu(model.Wn.T @ pool_x1.T) + F.relu(model.Wn.T @ pool_x2.T)
+    pool_repr = torch.cat((pool_pos, pool_neg), dim=0)
+    return torch.norm(pool_repr - train_center, p=1, dim=0)
+
+
+def train_trace(
+    model: TwoLayerCNN,
     cfg: Config,
-    train_signal: torch.Tensor,
-    train_noise: torch.Tensor,
-    train_labels: torch.Tensor,
-    train_easy: torch.Tensor,
-    test_signal: torch.Tensor,
-    test_noise: torch.Tensor,
-    test_labels: torch.Tensor,
+    train_x1: torch.Tensor,
+    train_x2: torch.Tensor,
+    train_y: torch.Tensor,
+    train_weak: torch.Tensor,
+    test_x1: torch.Tensor,
+    test_x2: torch.Tensor,
+    test_y: torch.Tensor,
+    test_weak: torch.Tensor,
+    epochs: int,
+    start_step: int = 0,
+) -> dict[str, list[float]]:
+    opt = torch.optim.SGD(model.parameters(), lr=cfg.lr)
+    trace = {k: [] for k in ["t", "gamma1", "gamma2", "rho", "train_loss", "test_loss", "train_acc", "test_acc", "test_acc_strong", "test_acc_weak"]}
+    for local_t in range(epochs):
+        opt.zero_grad()
+        loss = logistic_loss(model(train_x1, train_x2), train_y)
+        loss.backward()
+        opt.step()
+
+        should_record = (local_t == 0) or ((local_t + 1) % cfg.record_every == 0) or (local_t + 1 == epochs)
+        if not should_record:
+            continue
+
+        g1, g2, rho = progress_metrics(model, train_x1, train_x2, train_weak)
+        train_loss, train_acc = loss_and_acc(model, train_x1, train_x2, train_y)
+        test_loss, test_acc, strong_acc, weak_acc = evaluation_metrics(model, test_x1, test_x2, test_y, test_weak)
+        trace["t"].append(start_step + local_t + 1)
+        trace["gamma1"].append(g1)
+        trace["gamma2"].append(g2)
+        trace["rho"].append(rho)
+        trace["train_loss"].append(train_loss)
+        trace["test_loss"].append(test_loss)
+        trace["train_acc"].append(train_acc)
+        trace["test_acc"].append(test_acc)
+        trace["test_acc_strong"].append(strong_acc)
+        trace["test_acc_weak"].append(weak_acc)
+    return trace
+
+
+def extend_trace(left: dict[str, list[float]], right: dict[str, list[float]]) -> dict[str, list[float]]:
+    return {key: left[key] + right[key] for key in left}
+
+
+def run_full(
+    cfg: Config,
+    train_x1: torch.Tensor,
+    train_x2: torch.Tensor,
+    train_y: torch.Tensor,
+    train_weak: torch.Tensor,
+    test_x1: torch.Tensor,
+    test_x2: torch.Tensor,
+    test_y: torch.Tensor,
+    test_weak: torch.Tensor,
+) -> dict[str, list[float]]:
+    set_seed(cfg.seed + 11)
+    model = TwoLayerCNN(cfg.d, cfg.width, cfg.q)
+    return train_trace(model, cfg, train_x1, train_x2, train_y, train_weak, test_x1, test_x2, test_y, test_weak, cfg.epochs_before_query)
+
+
+def run_query_method(
+    method: str,
+    cfg: Config,
+    train_x1: torch.Tensor,
+    train_x2: torch.Tensor,
+    train_y: torch.Tensor,
+    train_weak: torch.Tensor,
+    test_x1: torch.Tensor,
+    test_x2: torch.Tensor,
+    test_y: torch.Tensor,
+    test_weak: torch.Tensor,
     initial: torch.Tensor,
 ) -> dict[str, list[float]]:
-    set_seed(cfg.seed + (0 if strategy == "perplexing" else 97))
-    model = TwoLayerNAL(cfg.d, cfg.width, cfg.q)
-    optimizer = torch.optim.SGD(model.parameters(), lr=cfg.lr)
+    set_seed(cfg.seed + {"random": 21, "uncertainty": 31, "diversity": 41}[method])
+    all_idx = torch.arange(len(train_y))
+    pool = all_idx[~torch.isin(all_idx, initial)][: cfg.pool_size]
+    model_before = TwoLayerCNN(cfg.d, cfg.width, cfg.q)
+    before = train_trace(
+        model_before,
+        cfg,
+        train_x1[initial],
+        train_x2[initial],
+        train_y[initial],
+        train_weak[initial],
+        test_x1,
+        test_x2,
+        test_y,
+        test_weak,
+        cfg.epochs_before_query,
+    )
 
-    labeled = initial.clone()
-    all_indices = torch.arange(len(train_labels))
-    history: dict[str, list[float]] = {
-        "labels": [],
-        "train_loss": [],
-        "test_accuracy": [],
-        "hard_fraction": [],
-        "mean_pool_margin": [],
-    }
-
-    for round_id in range(cfg.rounds):
-        loss = train_for_round(
-            model,
-            optimizer,
-            train_signal[labeled],
-            train_noise[labeled],
-            train_labels[labeled],
-            cfg.epochs_per_round,
-        )
-
-        pool_mask = torch.ones(len(train_labels), dtype=torch.bool)
-        pool_mask[labeled] = False
-        pool = all_indices[pool_mask]
-        with torch.no_grad():
-            margins = model(train_signal[pool], train_noise[pool]).abs()
-
-        history["labels"].append(float(len(labeled)))
-        history["train_loss"].append(float(loss))
-        history["test_accuracy"].append(accuracy(model, test_signal, test_noise, test_labels))
-        history["hard_fraction"].append(float((~train_easy[labeled]).float().mean().item()))
-        history["mean_pool_margin"].append(float(margins.mean().item()))
-
-        if round_id == cfg.rounds - 1 or len(pool) == 0:
-            break
-
-        take = min(cfg.add_per_round, len(pool))
-        if strategy == "perplexing":
-            chosen_local = torch.topk(margins, take, largest=False).indices
-        elif strategy == "random":
-            chosen_local = torch.randperm(len(pool))[:take]
+    with torch.no_grad():
+        if method == "random":
+            selected_local = torch.randperm(len(pool))[: cfg.query_labels]
+        elif method == "uncertainty":
+            margins = torch.abs(model_before(train_x1[pool], train_x2[pool]))
+            selected_local = torch.topk(margins, cfg.query_labels, largest=False).indices
+        elif method == "diversity":
+            distances = feature_distance(model_before, train_x1[initial], train_x2[initial], train_x1[pool], train_x2[pool])
+            selected_local = torch.topk(distances, cfg.query_labels, largest=True).indices
         else:
-            raise ValueError(f"Unknown strategy: {strategy}")
-        labeled = torch.cat((labeled, pool[chosen_local])).unique()
+            raise ValueError(method)
+    queried = pool[selected_local]
+    labeled = torch.cat((initial, queried)).unique()
 
-    return history
+    set_seed(cfg.seed + {"random": 121, "uncertainty": 131, "diversity": 141}[method])
+    model_after = TwoLayerCNN(cfg.d, cfg.width, cfg.q)
+    after = train_trace(
+        model_after,
+        cfg,
+        train_x1[labeled],
+        train_x2[labeled],
+        train_y[labeled],
+        train_weak[labeled],
+        test_x1,
+        test_x2,
+        test_y,
+        test_weak,
+        cfg.epochs_after_query,
+        start_step=cfg.epochs_before_query,
+    )
+    trace = extend_trace(before, after)
+    trace["queried_weak_fraction"] = [float(train_weak[queried].float().mean().item())]
+    trace["labeled_weak_count"] = [int(train_weak[labeled].sum().item())]
+    return trace
 
 
-def plot_results(results: dict[str, dict[str, list[float]]], output_dir: Path) -> Path:
-    output_dir.mkdir(parents=True, exist_ok=True)
-    fig, axes = plt.subplots(1, 3, figsize=(17, 4.8))
-    colors = {"perplexing": "#1f77b4", "random": "#7f7f7f"}
-    labels = {"perplexing": "Perplexing samples", "random": "Random samples"}
+def annotate_endpoint(ax: plt.Axes, xs: list[float], ys: list[float], color: str) -> None:
+    ax.text(xs[-1], ys[-1], f"{ys[-1]:.2f}", color=color, fontsize=14, fontweight="bold", ha="left", va="center")
 
-    for key, history in results.items():
-        xs = history["labels"]
-        axes[0].plot(xs, history["test_accuracy"], marker="o", linewidth=2.2, color=colors[key], label=labels[key])
-        axes[1].plot(xs, history["hard_fraction"], marker="o", linewidth=2.2, color=colors[key], label=labels[key])
-        axes[2].plot(xs, history["train_loss"], marker="o", linewidth=2.2, color=colors[key], label=labels[key])
 
-    axes[0].set_title("Test accuracy", fontweight="bold")
-    axes[0].set_xlabel("Labeled samples", fontweight="bold")
-    axes[0].set_ylabel("Accuracy", fontweight="bold")
-    axes[0].set_ylim(0.45, 1.02)
-    axes[0].grid(alpha=0.25)
+def plot_block(fig: plt.Figure, spec, title: str, trace: dict[str, list[float]], query_at: int | None) -> None:
+    inner = GridSpecFromSubplotSpec(1, 3, subplot_spec=spec, wspace=0.28)
+    axes = [fig.add_subplot(inner[0, i]) for i in range(3)]
+    t = trace["t"]
+    axes[0].plot(t, trace["rho"], color="green", linewidth=2.5, label=r"$\rho$")
+    axes[0].plot(t, trace["gamma1"], color="blue", linewidth=2.5, label=r"$\gamma_1$")
+    axes[0].plot(t, trace["gamma2"], color="red", linewidth=2.5, label=r"$\gamma_2$")
+    axes[0].set_title("Feature & Noise Learning")
+    axes[0].set_xlabel("t")
+    axes[0].legend(frameon=False, prop={"size": 12, "weight": "bold"})
+    annotate_endpoint(axes[0], t, trace["gamma1"], "blue")
+    annotate_endpoint(axes[0], t, trace["gamma2"], "red")
+    annotate_endpoint(axes[0], t, trace["rho"], "green")
 
-    axes[1].set_title("Hard-feature coverage", fontweight="bold")
-    axes[1].set_xlabel("Labeled samples", fontweight="bold")
-    axes[1].set_ylabel("Fraction", fontweight="bold")
-    axes[1].set_ylim(0.0, 0.65)
-    axes[1].grid(alpha=0.25)
+    axes[1].plot(t, trace["train_loss"], color="tab:blue", linewidth=2.5, label="train")
+    axes[1].plot(t, trace["test_loss"], color="tab:orange", linewidth=2.5, label="test")
+    axes[1].set_title("Loss")
+    axes[1].set_xlabel("t")
+    axes[1].legend(frameon=False, prop={"size": 12, "weight": "bold"})
 
-    axes[2].set_title("Training loss", fontweight="bold")
-    axes[2].set_xlabel("Labeled samples", fontweight="bold")
-    axes[2].set_ylabel("Logistic loss", fontweight="bold")
-    axes[2].grid(alpha=0.25)
+    axes[2].plot(t, trace["train_acc"], color="tab:red", linewidth=2.5, label="train")
+    axes[2].plot(t, trace["test_acc"], color="black", linewidth=2.5, label="test")
+    axes[2].plot(t, trace["test_acc_strong"], color="blue", linewidth=2.5, label="test u1")
+    axes[2].plot(t, trace["test_acc_weak"], color="red", linewidth=2.5, label="test u2")
+    axes[2].set_title("Accuracy")
+    axes[2].set_xlabel("t")
+    axes[2].set_ylabel("Accuracy")
+    axes[2].set_ylim(0.45, 1.03)
+    axes[2].legend(frameon=False, prop={"size": 11, "weight": "bold"})
+    annotate_endpoint(axes[2], t, trace["test_acc"], "black")
+    annotate_endpoint(axes[2], t, trace["test_acc_weak"], "red")
+    annotate_endpoint(axes[2], t, trace["test_acc_strong"], "blue")
 
     for ax in axes:
-        ax.tick_params(axis="both", which="major", labelsize=16, width=1.5)
+        if query_at is not None:
+            ax.axvline(query_at, color="gray", linewidth=1.5, alpha=0.7)
+        ax.grid(alpha=0.25)
+        ax.tick_params(axis="both", labelsize=12, width=1.2)
         for tick in ax.get_xticklabels() + ax.get_yticklabels():
             tick.set_fontweight("bold")
-        ax.legend(frameon=False, prop={"size": 17, "weight": "bold"})
+    axes[1].text(0.5, -0.52, title, transform=axes[1].transAxes, ha="center", fontsize=20, fontweight="bold")
 
-    fig.tight_layout()
-    path = output_dir / "active_learning_perplexing_samples_demo.png"
-    fig.savefig(path, dpi=220)
+
+def plot_figure(results: dict[str, dict[str, list[float]]], cfg: Config, output_dir: Path) -> Path:
+    output_dir.mkdir(parents=True, exist_ok=True)
+    fig = plt.figure(figsize=(23, 13))
+    outer = GridSpec(2, 2, figure=fig, hspace=0.72, wspace=0.22)
+    plot_block(fig, outer[0, 0], "(a) Full trained model", results["full"], query_at=None)
+    plot_block(fig, outer[0, 1], "(b) Random Sampling", results["random"], query_at=cfg.epochs_before_query)
+    plot_block(fig, outer[1, 0], "(c) Uncertainty Sampling", results["uncertainty"], query_at=cfg.epochs_before_query)
+    plot_block(fig, outer[1, 1], "(d) Diversity Sampling", results["diversity"], query_at=cfg.epochs_before_query)
+    fig.suptitle("Figure 2: Learning/memorization progress of features and noise", fontsize=24, fontweight="bold")
+    path = output_dir / "Figure_2_learning_memorization_progress.png"
+    fig.savefig(path, dpi=220, bbox_inches="tight")
     plt.close(fig)
     return path
 
@@ -240,50 +379,26 @@ def plot_results(results: dict[str, dict[str, list[float]]], output_dir: Path) -
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--output-dir", type=Path, default=Path("Figures"))
-    parser.add_argument("--epochs-per-round", type=int, default=Config.epochs_per_round)
-    parser.add_argument("--rounds", type=int, default=Config.rounds)
+    parser.add_argument("--d", type=int, default=Config.d)
     parser.add_argument("--seed", type=int, default=Config.seed)
     args = parser.parse_args()
 
-    cfg = Config(seed=args.seed, epochs_per_round=args.epochs_per_round, rounds=args.rounds)
+    cfg = Config(seed=args.seed, d=args.d)
     set_seed(cfg.seed)
-
-    train_signal, train_noise, train_labels, train_easy = make_dataset(cfg, cfg.n_train)
-    test_signal, test_noise, test_labels, _ = make_dataset(cfg, cfg.n_test)
-    initial = balanced_initial_indices(train_labels, cfg.initial_labels)
+    train_x1, train_x2, train_y, train_weak = make_dataset(cfg, cfg.n_train)
+    test_x1, test_x2, test_y, test_weak = make_dataset(cfg, cfg.n_test)
+    initial = choose_initial(train_y, train_weak, cfg)
 
     results = {
-        "perplexing": run_strategy(
-            "perplexing",
-            cfg,
-            train_signal,
-            train_noise,
-            train_labels,
-            train_easy,
-            test_signal,
-            test_noise,
-            test_labels,
-            initial,
-        ),
-        "random": run_strategy(
-            "random",
-            cfg,
-            train_signal,
-            train_noise,
-            train_labels,
-            train_easy,
-            test_signal,
-            test_noise,
-            test_labels,
-            initial,
-        ),
+        "full": run_full(cfg, train_x1, train_x2, train_y, train_weak, test_x1, test_x2, test_y, test_weak),
+        "random": run_query_method("random", cfg, train_x1, train_x2, train_y, train_weak, test_x1, test_x2, test_y, test_weak, initial),
+        "uncertainty": run_query_method("uncertainty", cfg, train_x1, train_x2, train_y, train_weak, test_x1, test_x2, test_y, test_weak, initial),
+        "diversity": run_query_method("diversity", cfg, train_x1, train_x2, train_y, train_weak, test_x1, test_x2, test_y, test_weak, initial),
     }
-
-    figure_path = plot_results(results, args.output_dir)
-    summary = {"config": asdict(cfg), "results": results, "figure": str(figure_path)}
-    summary_path = args.output_dir / "active_learning_perplexing_samples_demo.json"
-    summary_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
-    print(f"Saved {figure_path}")
+    figure = plot_figure(results, cfg, args.output_dir)
+    summary_path = args.output_dir / "Figure_2_learning_memorization_progress.json"
+    summary_path.write_text(json.dumps({"config": asdict(cfg), "results": results, "figure": str(figure)}, indent=2), encoding="utf-8")
+    print(f"Saved {figure}")
     print(f"Saved {summary_path}")
 
 
